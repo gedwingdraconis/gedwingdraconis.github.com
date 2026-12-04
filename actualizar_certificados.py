@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Genera las vistas previas (JPG) de los certificados y el manifest privado.
+"""Genera las imágenes de los certificados: copia privada y copia pública.
 
-Los PDF y las imágenes NUNCA se copian al sitio web público: se guardan en
-PRIVATE_ROOT (fuera del DocumentRoot) y se sirven mediante cursos/imagen.php
-con URLs firmadas y temporales.
+- Privado: /var/www/certificados_privados (fuera del sitio) para servir con
+  cursos/imagen.php mediante URLs firmadas y temporales.
+- Público: cursos/codigo-facilito + cursos/manifest.json para GitHub Pages.
+  En el servidor local, un .htaccess bloquea el acceso directo a la copia
+  pública; el sitio local usa siempre las URLs firmadas por PHP.
 
 Uso:
     python3 actualizar_certificados.py
-
-Para usar otra carpeta de PDFs:
-    CERTIFICADOS_DIR="/ruta/a/mis/certificados" python3 actualizar_certificados.py
 """
 
 import hashlib
@@ -39,10 +38,16 @@ PRIVATE_ROOT = os.environ.get("CERTIFICADOS_PRIVADOS", "/var/www/certificados_pr
 PUBLIC_ROOT = os.path.join(BASE_DIR, "cursos")
 INSTITUTION_SLUG = "codigo-facilito"
 INSTITUTION_NAME = "Código Facilito"
+
 PREVIEW_DIR = os.path.join(PRIVATE_ROOT, "previews")
 THUMB_DIR = os.path.join(PRIVATE_ROOT, "thumbs")
 PRIVATE_MANIFEST = os.path.join(PRIVATE_ROOT, "manifest.json")
 SECRET_PATH = os.path.join(PRIVATE_ROOT, ".secret")
+
+PUBLIC_INST_DIR = os.path.join(PUBLIC_ROOT, INSTITUTION_SLUG)
+PUBLIC_THUMB_DIR = os.path.join(PUBLIC_INST_DIR, "thumbs")
+PUBLIC_MANIFEST = os.path.join(PUBLIC_ROOT, "manifest.json")
+
 PREVIEW_MAX_WIDTH = 1600
 THUMB_MAX_WIDTH = 320
 JPEG_QUALITY = 88
@@ -93,10 +98,10 @@ def make_thumb(preview_path, thumb_path):
         img.save(thumb_path, "JPEG", quality=80, optimize=True)
 
 
-def is_outdated(pdf_path, out_path):
-    if not os.path.exists(out_path):
+def is_outdated(source, target):
+    if not os.path.exists(target):
         return True
-    return os.path.getmtime(pdf_path) > os.path.getmtime(out_path)
+    return os.path.getmtime(source) > os.path.getmtime(target)
 
 
 def ensure_secret():
@@ -114,22 +119,52 @@ def chmod_public(path, mode):
         pass
 
 
-def cleanup_legacy_public():
-    """Elimina cualquier imagen/PDF/manifest que haya quedado en el sitio público."""
-    legacy = os.path.join(PUBLIC_ROOT, INSTITUTION_SLUG)
-    if os.path.isdir(legacy):
-        shutil.rmtree(legacy, ignore_errors=True)
+def write_if_changed(path, content):
+    current = None
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as handle:
+            current = handle.read()
+    if current != content:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(content)
 
-    legacy_manifest = os.path.join(PUBLIC_ROOT, "manifest.json")
-    if os.path.exists(legacy_manifest):
-        os.remove(legacy_manifest)
 
-    if not os.path.isdir(PUBLIC_ROOT):
-        return
-    for root, _dirs, files in os.walk(PUBLIC_ROOT):
-        for name in files:
-            if name.lower().endswith((".jpg", ".jpeg", ".png", ".pdf")):
-                os.remove(os.path.join(root, name))
+def ensure_htaccess():
+    deny = (
+        "<IfModule mod_authz_core.c>\n"
+        "    Require all denied\n"
+        "</IfModule>\n"
+        "<IfModule !mod_authz_core.c>\n"
+        "    Order deny,allow\n"
+        "    Deny from all\n"
+        "</IfModule>\n"
+    )
+    write_if_changed(os.path.join(PUBLIC_INST_DIR, ".htaccess"), deny)
+    write_if_changed(
+        os.path.join(PUBLIC_ROOT, ".htaccess"),
+        '<Files "manifest.json">\n' + deny + "</Files>\n",
+    )
+
+
+def cleanup_stale(folders, expected):
+    for folder in folders:
+        if not os.path.isdir(folder):
+            continue
+        for file_name in os.listdir(folder):
+            path = os.path.join(folder, file_name)
+            if not os.path.isfile(path):
+                continue
+            if file_name.lower().endswith(".jpg") and file_name not in expected:
+                os.remove(path)
+
+
+def sync_public(preview_path, thumb_path, out_name):
+    public_preview = os.path.join(PUBLIC_INST_DIR, out_name)
+    public_thumb = os.path.join(PUBLIC_THUMB_DIR, out_name)
+    if is_outdated(preview_path, public_preview):
+        shutil.copy2(preview_path, public_preview)
+    if is_outdated(thumb_path, public_thumb):
+        shutil.copy2(thumb_path, public_thumb)
 
 
 def build():
@@ -137,11 +172,10 @@ def build():
         print(f"ERROR: no existe la carpeta de PDFs: {SOURCE_DIR}", file=sys.stderr)
         return 1
 
-    os.makedirs(PREVIEW_DIR, exist_ok=True)
-    os.makedirs(THUMB_DIR, exist_ok=True)
+    for folder in (PREVIEW_DIR, THUMB_DIR, PUBLIC_INST_DIR, PUBLIC_THUMB_DIR):
+        os.makedirs(folder, exist_ok=True)
+        chmod_public(folder, 0o755)
     chmod_public(PRIVATE_ROOT, 0o755)
-    chmod_public(PREVIEW_DIR, 0o755)
-    chmod_public(THUMB_DIR, 0o755)
     ensure_secret()
 
     pdfs = sorted(
@@ -171,6 +205,7 @@ def build():
         if is_outdated(pdf_path, thumb_path) or is_outdated(preview_path, thumb_path):
             make_thumb(preview_path, thumb_path)
 
+        sync_public(preview_path, thumb_path, out_name)
         entries.append(
             {
                 "fileName": name,
@@ -180,30 +215,41 @@ def build():
             }
         )
 
-    for folder in (PREVIEW_DIR, THUMB_DIR):
-        for file_name in os.listdir(folder):
-            path = os.path.join(folder, file_name)
-            if not os.path.isfile(path):
-                continue
-            if file_name.lower().endswith(".jpg") and file_name not in expected:
-                os.remove(path)
+    cleanup_stale((PREVIEW_DIR, THUMB_DIR, PUBLIC_INST_DIR, PUBLIC_THUMB_DIR), expected)
 
     with open(PRIVATE_MANIFEST, "w", encoding="utf-8") as handle:
         json.dump([{"institution": INSTITUTION_NAME, "files": entries}], handle, ensure_ascii=False, indent=2)
         handle.write("\n")
     chmod_public(PRIVATE_MANIFEST, 0o644)
 
-    for folder in (PREVIEW_DIR, THUMB_DIR):
+    public_entries = [
+        {
+            "fileName": entry["fileName"],
+            "title": entry["title"],
+            "type": "image/jpeg",
+            "url": f"cursos/{INSTITUTION_SLUG}/{entry['preview']}",
+            "thumb": f"cursos/{INSTITUTION_SLUG}/thumbs/{entry['thumb']}",
+        }
+        for entry in entries
+    ]
+    with open(PUBLIC_MANIFEST, "w", encoding="utf-8") as handle:
+        json.dump([{"institution": INSTITUTION_NAME, "files": public_entries}], handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    chmod_public(PUBLIC_MANIFEST, 0o644)
+
+    for folder in (PREVIEW_DIR, THUMB_DIR, PUBLIC_INST_DIR, PUBLIC_THUMB_DIR):
+        if not os.path.isdir(folder):
+            continue
         for file_name in os.listdir(folder):
             path = os.path.join(folder, file_name)
             if os.path.isfile(path):
                 chmod_public(path, 0o644)
 
-    cleanup_legacy_public()
+    ensure_htaccess()
 
     print(f"Listo: {len(entries)} certificado(s) procesado(s).")
-    print(f"Privado: {PRIVATE_ROOT}")
-    print("El sitio público ya no contiene imágenes; se sirven vía PHP.")
+    print(f"Privado (PHP local): {PRIVATE_ROOT}")
+    print(f"Público (GitHub Pages): {PUBLIC_INST_DIR} + {PUBLIC_MANIFEST}")
     return 0
 
 
