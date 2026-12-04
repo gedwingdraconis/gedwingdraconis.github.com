@@ -1,0 +1,6 @@
+# Certificados: nunca subir originales ni imágenes privadas
+*.pdf
+cursos/**/*.jpg
+cursos/**/*.jpeg
+cursos/**/*.png
+.secret
